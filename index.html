@@ -1,0 +1,168 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Game Review</title>
+<style>
+:root{color-scheme:light dark;font-family:system-ui,sans-serif}
+body{margin:0 auto;max-width:480px;padding:8px}
+input,select,button{font:inherit;padding:8px}
+.row{display:flex;gap:6px;margin:6px 0}.row>:first-child{flex:1;min-width:0}
+#board{display:grid;grid-template-columns:repeat(8,1fr);container-type:inline-size}
+#board div{aspect-ratio:1;display:grid;place-items:center;font-size:9.5cqw;line-height:1}
+.l{background:#eeeed2}.d{background:#769656}.hl{box-shadow:inset 0 0 0 99px #ff06}.bm{box-shadow:inset 0 0 0 3px #06c}
+.w{color:#fff;text-shadow:0 0 2px #000,0 0 2px #000}.b{color:#111}
+#bar{height:10px;background:#333}#fill{height:100%;background:#eee;width:50%}
+svg{width:100%;height:70px;background:#8883}
+#moves span{display:inline-block;padding:3px 6px;cursor:pointer}#moves .cur{background:#8886}
+.Best,.Excellent{color:#3a3}.Inaccuracy{color:#c90}.Mistake{color:#e70}.Blunder{color:#d22}
+</style>
+<div class="row"><input id="user" value="Ashok4010"><button id="load">Load games</button></div>
+<div class="row"><select id="games"></select><button id="more">Older</button></div>
+<details><summary>Bot game? Paste PGN</summary><textarea id="pgn" rows="5" style="width:100%"></textarea><button id="add">Add game</button></details>
+<div class="row"><select id="depth"><option value="10">Fast</option><option value="13" selected>Normal</option><option value="16">Deep (slow)</option></select><button id="go">Review</button></div>
+<div id="status"></div>
+<div id="bar"><div id="fill"></div></div>
+<div id="board"></div>
+<div class="row"><button id="prev">◀ Prev</button><button id="next">Next ▶</button></div>
+<div id="info"></div>
+<svg id="graph" viewBox="0 0 100 100" preserveAspectRatio="none"></svg>
+<div id="summary"></div><div id="moves"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const SF='https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js';
+let archives=[],games=[],fens=[new Chess().fen()],plies=[],evals=[],at=0,run=0,engine,queue=Promise.resolve();
+
+const getJSON=async u=>{const r=await fetch(u);if(!r.ok)throw Error('Chess.com error '+r.status);return r.json()};
+const fail=e=>$('status').textContent='Error: '+e.message;
+
+async function older(){
+  const url=archives.pop(); if(!url){$('status').textContent='No more games';return}
+  const list=(await getJSON(url)).games.filter(g=>g.rules==='chess'&&g.pgn).reverse();
+  for(const g of list){
+    games.push(g);
+    const date=new Date(g.end_time*1000).toLocaleDateString();
+    const score=g.white.result==='win'?'1-0':g.black.result==='win'?'0-1':'½-½';
+    $('games').add(new Option(`${date} ${g.white.username} ${score} ${g.black.username} (${g.time_class})`,games.length-1));
+  }
+  $('status').textContent=games.length+' games loaded';
+}
+$('load').onclick=async()=>{try{
+  $('status').textContent='Loading…';
+  games=[];$('games').length=0;
+  archives=(await getJSON(`https://api.chess.com/pub/player/${$('user').value.trim().toLowerCase()}/games/archives`)).archives;
+  await older(); pick();
+}catch(e){fail(e)}};
+$('more').onclick=()=>older().catch(fail);
+$('games').onchange=pick;
+$('add').onclick=()=>{
+  const pgn=$('pgn').value.trim();
+  if(!pgn||!new Chess().load_pgn(pgn.replace(/\{[^}]*\}/g,''))){$('status').textContent='Could not read that PGN';return}
+  const tag=n=>((pgn.match(new RegExp('\\['+n+' "([^"<>&]*)"'))||[])[1]||n);
+  games.push({pgn,white:{username:tag('White')},black:{username:tag('Black')}});
+  $('games').add(new Option(`Pasted: ${tag('White')} vs ${tag('Black')}`,games.length-1));
+  $('games').value=games.length-1;
+  $('status').textContent='Game added. Tap Review';
+  pick();
+};
+
+function pick(){
+  const g=games[$('games').value]; if(!g)return;
+  run++;
+  const c=new Chess(); c.load_pgn(g.pgn.replace(/\{[^}]*\}/g,''));
+  plies=c.history({verbose:true});
+  const start=(g.pgn.match(/\[FEN "([^"]+)"/)||[])[1];
+  const r=start?new Chess(start):new Chess();
+  fens=[r.fen()];
+  for(const m of plies){r.move(m);fens.push(r.fen())}
+  evals=[];at=0;$('summary').textContent='';draw();
+}
+
+async function startEngine(){
+  if(engine)return;
+  const src=await (await fetch(SF)).text();
+  engine=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+}
+function analyse(fen,depth){
+  const c=new Chess(fen),sign=c.turn()==='w'?1:-1;
+  if(c.game_over())return Promise.resolve({cp:c.in_checkmate()?-sign*1e5:0});
+  return queue=queue.then(()=>new Promise((ok,no)=>{
+    let cp=0;
+    engine.onerror=()=>no(Error('Engine failed to start'));
+    engine.onmessage=e=>{
+      const s=String(e.data),m=s.match(/score (cp|mate) (-?\d+)/);
+      if(m&&!/bound/.test(s))cp=sign*(m[1]==='cp'?+m[2]:Math.sign(+m[2])*1e5);
+      if(s.startsWith('bestmove'))ok({cp,best:s.split(' ')[1]});
+    };
+    engine.postMessage('position fen '+fen);
+    engine.postMessage('go depth '+depth);
+  }));
+}
+const win=cp=>100/(1+Math.exp(-0.00368208*Math.max(-2000,Math.min(2000,cp))));
+
+function judge(i){
+  const m=plies[i],a=evals[i],b=evals[i+1];
+  const white=fens[i].split(' ')[1]==='w';
+  const best=a.best===m.from+m.to+(m.promotion||'');
+  const drop=best?0:Math.max(0,(win(a.cp)-win(b.cp))*(white?1:-1));
+  const label=best?'Best':drop<=2?'Excellent':drop<=5?'Good':drop<=10?'Inaccuracy':drop<=20?'Mistake':'Blunder';
+  const acc=Math.max(0,Math.min(100,103.1668*Math.exp(-0.04354*drop)-3.1669));
+  return {white,label,acc};
+}
+
+$('go').onclick=async()=>{
+  if(!plies.length)return;
+  const id=++run,depth=$('depth').value;
+  try{
+    $('status').textContent='Starting engine…';
+    await startEngine();
+    evals=[];
+    for(let i=0;i<fens.length;i++){
+      const r=await analyse(fens[i],depth);
+      if(id!==run)return;
+      evals[i]=r;
+      $('status').textContent=`Analysing ${i+1}/${fens.length}`;
+      draw();
+    }
+    $('status').textContent='Review done';
+    summary();
+  }catch(e){engine=null;queue=Promise.resolve();fail(e)}
+};
+
+function summary(){
+  const g=games[$('games').value];
+  $('summary').innerHTML=[true,false].map(w=>{
+    const list=plies.map((_,i)=>judge(i)).filter(j=>j.white===w);
+    if(!list.length)return '';
+    const count={};list.forEach(j=>count[j.label]=(count[j.label]||0)+1);
+    return `<p><b>${(w?g.white:g.black).username}</b>: ${(list.reduce((s,j)=>s+j.acc,0)/list.length).toFixed(1)} accuracy<br>`+
+      Object.entries(count).map(([k,v])=>`<span class="${k}">${k} ${v}</span>`).join(' · ')+'</p>';
+  }).join('');
+}
+
+function draw(){
+  const g=games[$('games').value];
+  const flip=g&&g.black.username.toLowerCase()===$('user').value.trim().toLowerCase();
+  const sq=new Chess(fens[at]).board().flatMap((row,r)=>row.map((p,f)=>({p,n:'abcdefgh'[f]+(8-r),c:(r+f)%2?'d':'l'})));
+  if(flip)sq.reverse();
+  const last=plies[at-1],best=at&&evals[at-1]&&evals[at-1].best;
+  $('board').innerHTML=sq.map(s=>{
+    const hl=last&&(s.n===last.from||s.n===last.to)?' hl':'';
+    const bm=best&&(s.n===best.slice(0,2)||s.n===best.slice(2,4))?' bm':'';
+    const piece=s.p?`<span class="${s.p.color}">${{p:'♟',n:'♞',b:'♝',r:'♜',q:'♛',k:'♚'}[s.p.type]}\uFE0E</span>`:'';
+    return `<div class="${s.c}${hl}${bm}">${piece}</div>`;
+  }).join('');
+  const e=evals[at];
+  $('fill').style.width=(e?win(e.cp):50)+'%';
+  const label=at&&evals[at]?judge(at-1).label:'';
+  $('info').innerHTML=last?`${last.san} <b class="${label}">${label}</b> ${e?(Math.abs(e.cp)>9e4?'mate':(e.cp/100).toFixed(1)):''}`:'Start position';
+  $('graph').innerHTML=`<polyline fill="none" stroke="currentColor" vector-effect="non-scaling-stroke" points="${evals.map((v,i)=>`${i*100/Math.max(1,fens.length-1)},${100-win(v.cp)}`).join(' ')}"/>`;
+  $('moves').innerHTML=plies.map((m,i)=>{
+    const l=evals[i+1]?judge(i).label:'';
+    return `<span data-i="${i+1}" class="${l}${at===i+1?' cur':''}">${i%2?'':i/2+1+'. '}${m.san}</span>`;
+  }).join('');
+}
+$('moves').onclick=e=>{if(e.target.dataset.i){at=+e.target.dataset.i;draw()}};
+$('prev').onclick=()=>{at=Math.max(0,at-1);draw()};
+$('next').onclick=()=>{at=Math.min(fens.length-1,at+1);draw()};
+draw();
+</script>
