@@ -19,11 +19,14 @@ svg{width:100%;height:70px;background:#8883}
 <div class="row"><select id="games"></select><button id="more">Older</button></div>
 <details><summary>Bot game? Paste PGN</summary><textarea id="pgn" rows="5" style="width:100%"></textarea><button id="add">Add game</button></details>
 <div class="row"><select id="depth"><option value="10">Fast</option><option value="13" selected>Normal</option><option value="16">Deep (slow)</option></select><button id="go">Review</button></div>
-<div id="status"></div>
+<div id="status"></div><h3 id="me"></h3>
 <div id="bar"><div id="fill"></div></div>
+<div id="top"></div>
 <div id="board"></div>
+<div id="bottom"></div>
 <div class="row"><button id="prev">◀ Prev</button><button id="next">Next ▶</button></div>
-<div id="info"></div>
+<button id="miss">Next mistake ▶▶</button>
+<div id="info"></div><div id="tip"></div>
 <svg id="graph" viewBox="0 0 100 100" preserveAspectRatio="none"></svg>
 <div id="summary"></div><div id="moves"></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
@@ -56,25 +59,36 @@ $('more').onclick=()=>older().catch(fail);
 $('games').onchange=pick;
 $('add').onclick=()=>{
   const pgn=$('pgn').value.trim();
-  if(!pgn||!new Chess().load_pgn(pgn.replace(/\{[^}]*\}/g,''))){$('status').textContent='Could not read that PGN';return}
+  if(!pgn||/\[Result "\*"\]/.test(pgn)||!new Chess().load_pgn(tidy(pgn))){$('status').textContent='Paste the PGN of a finished game';return}
   const tag=n=>((pgn.match(new RegExp('\\['+n+' "([^"<>&]*)"'))||[])[1]||n);
   games.push({pgn,white:{username:tag('White')},black:{username:tag('Black')}});
   $('games').add(new Option(`Pasted: ${tag('White')} vs ${tag('Black')}`,games.length-1));
   $('games').value=games.length-1;
-  $('status').textContent='Game added. Tap Review';
   pick();
 };
 
+function tidy(pgn){
+  const lines=pgn.replace(/\{[^}]*\}/g,'').split(/\r?\n/).map(l=>l.trim());
+  const head=lines.filter(l=>l.startsWith('[')),body=lines.filter(l=>l&&!l.startsWith('['));
+  return (head.length?head.join('\n')+'\n\n':'')+body.join(' ');
+}
+const key=()=>'review:'+fens[0]+plies.map(m=>m.from+m.to+(m.promotion||'')).join('');
 function pick(){
   const g=games[$('games').value]; if(!g)return;
   run++;
-  const c=new Chess(); c.load_pgn(g.pgn.replace(/\{[^}]*\}/g,''));
+  const c=new Chess(); c.load_pgn(tidy(g.pgn));
   plies=c.history({verbose:true});
   const start=(g.pgn.match(/\[FEN "([^"]+)"/)||[])[1];
   const r=start?new Chess(start):new Chess();
   fens=[r.fen()];
   for(const m of plies){r.move(m);fens.push(r.fen())}
-  evals=[];at=0;$('summary').textContent='';draw();
+  evals=[];at=0;$('summary').textContent='';
+  try{evals=JSON.parse(localStorage.getItem(key()))||[]}catch(e){}
+  const me=$('user').value.trim().toLowerCase();
+  $('me').textContent=g.white.username.toLowerCase()===me?'You played White':g.black.username.toLowerCase()===me?'You played Black':'';
+  $('status').textContent=evals.length?'Saved review loaded':'Tap Review';
+  if(evals.length)summary();
+  draw();
 }
 
 async function startEngine(){
@@ -86,12 +100,14 @@ function analyse(fen,depth){
   const c=new Chess(fen),sign=c.turn()==='w'?1:-1;
   if(c.game_over())return Promise.resolve({cp:c.in_checkmate()?-sign*1e5:0});
   return queue=queue.then(()=>new Promise((ok,no)=>{
-    let cp=0;
+    let cp=0,pv=[];
     engine.onerror=()=>no(Error('Engine failed to start'));
     engine.onmessage=e=>{
       const s=String(e.data),m=s.match(/score (cp|mate) (-?\d+)/);
       if(m&&!/bound/.test(s))cp=sign*(m[1]==='cp'?+m[2]:Math.sign(+m[2])*1e5);
-      if(s.startsWith('bestmove'))ok({cp,best:s.split(' ')[1]});
+      const line=s.match(/ pv (.+)/);
+      if(line&&!/bound/.test(s))pv=line[1].split(' ');
+      if(s.startsWith('bestmove'))ok({cp,pv,best:s.split(' ')[1]});
     };
     engine.postMessage('position fen '+fen);
     engine.postMessage('go depth '+depth);
@@ -123,7 +139,8 @@ $('go').onclick=async()=>{
       $('status').textContent=`Analysing ${i+1}/${fens.length}`;
       draw();
     }
-    $('status').textContent='Review done';
+    try{localStorage.setItem(key(),JSON.stringify(evals))}catch(e){}
+    $('status').textContent='Review done and saved';
     summary();
   }catch(e){engine=null;queue=Promise.resolve();fail(e)}
 };
@@ -139,11 +156,47 @@ function summary(){
   }).join('');
 }
 
+function toSan(fen,moves){
+  const c=new Chess(fen),out=[];
+  for(const u of moves){
+    const m=c.move({from:u.slice(0,2),to:u.slice(2,4),promotion:u[4]});
+    if(!m)break;
+    out.push(m.san);
+  }
+  return out;
+}
+function tip(){
+  const lines=[],prev=evals[at-1],now=evals[at];
+  if(prev&&now&&judge(at-1).label!=='Best'){
+    const l=toSan(fens[at-1],prev.pv.slice(0,4));
+    if(l.length)lines.push(`Better was <b>${l[0]}</b> (${l.join(' ')})`);
+  }
+  if(now){
+    const l=toSan(fens[at],now.pv.slice(0,1));
+    if(l.length)lines.push(`Suggested next: <b>${l[0]}</b>`);
+  }
+  $('tip').innerHTML=lines.join('<br>');
+}
+$('miss').onclick=()=>{
+  for(let k=1;k<=plies.length;k++){
+    const i=(at+k-1)%plies.length+1;
+    if(evals[i]&&['Inaccuracy','Mistake','Blunder'].includes(judge(i-1).label)){at=i;draw();return}
+  }
+  $('status').textContent='No mistakes found. Review the game first';
+};
 function draw(){
+  tip();
   const g=games[$('games').value];
   const flip=g&&g.black.username.toLowerCase()===$('user').value.trim().toLowerCase();
   const sq=new Chess(fens[at]).board().flatMap((row,r)=>row.map((p,f)=>({p,n:'abcdefgh'[f]+(8-r),c:(r+f)%2?'d':'l'})));
   if(flip)sq.reverse();
+  const name=white=>{
+    if(!g)return '';
+    const n=(white?g.white:g.black).username;
+    return `${white?'⚪ White':'⚫ Black'}: <b>${n}</b>${n.toLowerCase()===$('user').value.trim().toLowerCase()?' (You)':''}`;
+  };
+  $('top').innerHTML=name(flip);
+  $('bottom').innerHTML=name(!flip);
   const last=plies[at-1],best=at&&evals[at-1]&&evals[at-1].best;
   $('board').innerHTML=sq.map(s=>{
     const hl=last&&(s.n===last.from||s.n===last.to)?' hl':'';
